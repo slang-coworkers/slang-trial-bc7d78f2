@@ -2120,6 +2120,19 @@ public:
         Expr** outToExpr,
         InitializerListExpr* fromInitializerListExpr);
 
+    /// Try to read a vector value from an initializer list element-wise,
+    /// for a list that mixes scalars with (sub-)vectors and stops short of
+    /// the destination vector's element count. See the definition for the
+    /// exact shape this accepts.
+    ///
+    /// Returns `false` (without diagnosing) when the destination isn't a
+    /// vector or the list doesn't have that shape, so the caller can fall
+    /// back to its normal handling.
+    bool _readVectorValueFromInitializerList(
+        Type* toType,
+        Expr** outToExpr,
+        InitializerListExpr* fromInitializerListExpr);
+
     /// Report that implicit type coercion is not possible.
     bool _failedCoercion(Type* toType, Expr** outToExpr, Expr* fromExpr, DiagnosticSink* sink);
 

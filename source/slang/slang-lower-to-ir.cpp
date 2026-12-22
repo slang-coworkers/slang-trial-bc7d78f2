@@ -6843,17 +6843,34 @@ struct ExprLoweringVisitorBase : public ExprVisitor<Derived, LoweredValInfo>
         {
             UInt elementCount = (UInt)getIntVal(vectorType->getElementCount());
 
+            // An argument can cover more than one element: a vector of the
+            // same element type contributes its own elements, just as it
+            // would to a mixed-form vector constructor. Only the elements
+            // the arguments leave uncovered are default-initialized.
+            UInt coveredElementCount = 0;
             for (UInt ee = 0; ee < argCount; ++ee)
             {
                 auto argExpr = expr->args[ee];
                 LoweredValInfo argVal = lowerRValueExpr(context, argExpr);
                 args.add(getSimpleVal(context, argVal));
+
+                if (auto argVecType = as<VectorExpressionType>(argExpr->type.type))
+                {
+                    if (argVecType->getElementType()->equals(vectorType->getElementType()))
+                        coveredElementCount += (UInt)getIntVal(argVecType->getElementCount());
+                    else
+                        coveredElementCount++;
+                }
+                else
+                {
+                    coveredElementCount++;
+                }
             }
-            if (elementCount > argCount)
+            if (elementCount > coveredElementCount)
             {
                 auto irDefaultValue =
                     getSimpleVal(context, getDefaultVal(vectorType->getElementType()));
-                for (UInt ee = argCount; ee < elementCount; ++ee)
+                for (UInt ee = coveredElementCount; ee < elementCount; ++ee)
                 {
                     args.add(irDefaultValue);
                 }

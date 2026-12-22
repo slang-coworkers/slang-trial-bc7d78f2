@@ -1388,6 +1388,119 @@ bool SemanticsVisitor::_readAggregateValueFromInitializerList(
     return true;
 }
 
+// Try to read a vector value from an initializer list element-wise.
+//
+// A list that mixes scalars and (sub-)vectors to initialize a vector must
+// be consumed element-wise, so that a `vector` argument contributes its
+// own elements in order, and elements the list does not cover are
+// default-initialized — the same tail-padding an all-scalar list that
+// stops short already gets. The ordinary constructor overloads cannot
+// express that: matching one would splat each scalar argument across a
+// whole `vector` parameter, duplicating elements.
+//
+// This only applies where such a splat match is possible in the first
+// place, i.e. for the vector sizes the built-in mixed-form constructor
+// overloads cover, and only for a list that stops short of the
+// destination's element count; a list that fills the vector exactly
+// resolves through those overloads to the same element-wise result.
+//
+// Returns `false` (without diagnosing) when the destination isn't a vector
+// or the list doesn't have that shape, so the caller can fall back to its
+// normal handling. A coercion attempt on a matching list may still fail on
+// an inconvertible argument, in which case any diagnostic it produced is
+// dropped here so the fallback paths report the failure in their own words.
+bool SemanticsVisitor::_readVectorValueFromInitializerList(
+    Type* toType,
+    Expr** outToExpr,
+    InitializerListExpr* fromInitializerListExpr)
+{
+    auto toVecType = as<VectorExpressionType>(unwrapModifiedType(toType));
+    if (!toVecType)
+        return false;
+
+    auto constToElementCount = as<ConstantIntVal>(toVecType->getElementCount());
+    if (!constToElementCount)
+        return false;
+    UInt toElementCountValue = (UInt)constToElementCount->getValue();
+    if (toElementCountValue < 2 || toElementCountValue > 4)
+        return false;
+    auto toElementType = toVecType->getElementType();
+
+    bool anyVectorArg = false;
+    UInt coveredElementCount = 0;
+    for (auto arg : fromInitializerListExpr->args)
+    {
+        auto argVecType = as<VectorExpressionType>(arg->type.type);
+        if (!argVecType)
+        {
+            if (!isEffectivelyScalarForInitializerLists(arg->type))
+                return false;
+            coveredElementCount++;
+            continue;
+        }
+
+        auto argElementCount = as<ConstantIntVal>(argVecType->getElementCount());
+        if (!argElementCount)
+            return false;
+
+        // A vector argument must be element-convertible to the destination
+        // the same way a constructor parameter would require.
+        ConversionCost cost = kConversionCost_Explicit;
+        if (!canCoerce(toElementType, argVecType->getElementType(), nullptr, &cost) ||
+            cost >= kConversionCost_Explicit)
+            return false;
+
+        coveredElementCount += (UInt)argElementCount->getValue();
+        anyVectorArg = true;
+    }
+
+    // Lists with no vector argument, and lists that fill (or over-fill) the
+    // destination, keep their existing handling.
+    if (!anyVectorArg || coveredElementCount >= toElementCountValue)
+        return false;
+
+    DiagnosticSink tempSink(getSourceManager(), nullptr, getSink());
+    List<Expr*> coercedArgs;
+    for (auto arg : fromInitializerListExpr->args)
+    {
+        // A scalar argument covers one element; a vector argument is
+        // coerced once, as a whole, and covers its own element count.
+        // Elements past the end of the list are left out here and filled
+        // with the default value by the initializer-list lowering.
+        Expr* coercedArg = nullptr;
+        auto argVecType = as<VectorExpressionType>(arg->type.type);
+        Type* argTargetType = toElementType;
+        if (argVecType)
+            argTargetType = createVectorType(toElementType, argVecType->getElementCount());
+        if (!_coerce(
+                CoercionSite::Initializer,
+                argTargetType,
+                outToExpr ? &coercedArg : nullptr,
+                arg->type,
+                arg,
+                &tempSink,
+                nullptr,
+                nullptr))
+        {
+            return false;
+        }
+        if (coercedArg)
+            coercedArgs.add(coercedArg);
+    }
+
+    if (outToExpr)
+    {
+        auto toInitializerListExpr = m_astBuilder->create<InitializerListExpr>();
+        toInitializerListExpr->loc = fromInitializerListExpr->loc;
+        toInitializerListExpr->type = QualType(toVecType);
+        toInitializerListExpr->args = coercedArgs;
+
+        *outToExpr = toInitializerListExpr;
+    }
+
+    return true;
+}
+
 bool SemanticsVisitor::_coerceInitializerList(
     Type* toType,
     Expr** outToExpr,
@@ -1409,6 +1522,14 @@ bool SemanticsVisitor::_coerceInitializerList(
     if (!as<InitializerListType>(fromInitializerListExpr->type) &&
         !canCoerce(toType, fromInitializerListExpr->type, nullptr))
         return _failedCoercion(toType, outToExpr, fromInitializerListExpr, getSink());
+
+    // A list that mixes scalars with (sub-)vectors must be consumed
+    // element-wise rather than through a constructor overload that would
+    // splat each scalar across a whole vector parameter.
+    if (_readVectorValueFromInitializerList(toType, outToExpr, fromInitializerListExpr))
+    {
+        return true;
+    }
 
     // Try to invoke the user-defined constructor if it exists. This call will
     // report error diagnostics if the used-defined constructor exists but does not
